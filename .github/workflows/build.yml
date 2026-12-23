@@ -1,0 +1,41 @@
+# Tests every change on Windows and builds the program.
+# A tag such as v0.2.1 also puts the program under Releases.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest pyinstaller
+      - run: python -m pytest -q tests
+      - run: pyinstaller --noconfirm redact.spec
+      - name: Try the finished program on an invented scan
+        shell: pwsh
+        run: |
+          python tests/synthetic.py samples
+          $p = Start-Process dist/KVKK-PDF-Redactor.exe -ArgumentList "--auto","samples/letter0_scan.pdf" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
+          if (-not (Test-Path samples/letter0_scan_redacted.pdf)) { throw "no result" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: KVKK-PDF-Redactor
+          path: dist/KVKK-PDF-Redactor.exe
+      - name: Put the program under Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/KVKK-PDF-Redactor.exe --clobber
