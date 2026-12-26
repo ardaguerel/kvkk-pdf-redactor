@@ -16,7 +16,8 @@ SURNAMES = R.FAMILY_NAMES | FAMILY_FIRST
 OWN_FIRST = R.FIRST_NAMES - WORLD_FIRST - {*FOREIGN} | {*TURKISH, *KURDISH}         # names from Turkey
 CELL = re.compile(rf"(?:(?<={GAP})|^)\S")          # start of a table cell
 # what may stand between a label and its value; scans add stray marks and single letters
-FILLER = re.compile(r"\s*(?:\([^)]*\))?[\s:;.=|\-–_]*")
+MASKED = re.compile(r"(?=[\d \-]*[Xx*•#]{2})[\dXx*•#]+(?:[ \-][\dXx*•#]+)*")
+FILLER = re.compile(r"\s*(?:\([^)]*\))?[\s:;.=|#\-–_]*")
 FILLER_OCR = re.compile(r"(?:\s|\([^)]{0,30}\)|[^\w\s+(]|\((?!\d)|\b[a-zı](?=[\s:;|>(]|$))*")
 
 
@@ -391,14 +392,22 @@ class Detector:
                 after = row.text[t[k].b:]
                 marked = bool(MARK.match(after))
                 found = R.find_label(joined, row.ocr)
+                if after.lstrip()[:1] == "#":      # "Medical Record #: 123" is "Medical Record No: 123"
+                    with_no = R.find_label(joined + "NO", False)
+                    found = (with_no[0], with_no[1] - 1, True) if with_no else found
+                    marked = bool(MARK.match(after.replace("#", "", 1)))
                 if found:
                     kind, words, exact = found
                     alone = words == 1 and not marked and (len(t) > 4 or after.strip() and not after.startswith(GAP))
                     if alone and kind in (R.PHONE, R.PROTOCOL, R.RECORD, R.ID) and after.startswith(GAP) and \
                             (not i or GAP in row.text[t[i - 1].b:t[i].a]) and len(R.digits_of(after.split(GAP)[1])) >= 5:
                         alone = False              # "Telefon | 0212 ..." in a table with several columns
+                    if alone and joined in R.SHORT_NUMBERS and re.match(r"\W{0,3}(?:\w-?)?\d(?:[ \-./]?\d){4}", after):
+                        alone = False              # "the patient (MRN 904-82-1175) was seen"
                     if joined in R.COLON:
                         alone = not Detector._short_label(row, i, k, joined, marked)
+                    if joined.endswith("INGPHYSICIAN") and not marked:
+                        alone = True               # "the treating physician decides"
                     if joined == "FULLNAME" and not marked and k + 1 < len(t) and t[k + 1].f in ("OF", "AND"):
                         alone = True               # "disclose the full name of the investigator"
                     size = len(joined) + (0.5 if exact else 0)
@@ -758,6 +767,9 @@ class Detector:
                 if len(d) >= 7:
                     self.numbers[d] = R.ID
                     out += self._hit(vrow, m.start(), m.end(), R.ID)
+            m = None if out else MASKED.match(vrow.text, a, b)
+            if m and len(R.digits_of(m.group())) > 1:                # XXX-XX-4821: the last digits still help to find somebody
+                out += self._hit(vrow, m.start(), m.end(), R.ID)
             if not out and row.ocr:                # badly misread, but the length fits
                 w = next((w for w in re.finditer(r"\S{9,14}", vrow.text[a:b]) if re.search(r"\d", w.group())), None)
                 if w:
@@ -770,6 +782,8 @@ class Detector:
                 if len(R.digits_of(m.group())) >= 3:         # skips stray marks before the number
                     s, e = a + m.start(), a + m.end()
                     break
+            if vrow.text[s:e].endswith(")") and "(" not in vrow.text[s:e]:
+                e -= 1                             # (MRN 904-82-1175)
             if whole:
                 s, e = a + whole.start(1), a + whole.end(1)
             v = vrow.text[s:e].strip()
@@ -778,7 +792,10 @@ class Detector:
             plain = v.translate(R.OCR_DIGITS) if row.ocr else v      # 2383799B in a scan is a number
             if row.ocr and len(re.findall(r"[^\W_]", v)) < 5:
                 return out                         # "115p" is a misread number, not a study code: the user has to look
-            if R.looks_like_study_code(plain if len(R.digits_of(plain)) >= 6 else v):
+            label = "".join(row.f[lab[3]:lab[4]].split())
+            names = {label, label + "NO"}          # "Chart #" is "Chart No"
+            own = names & R.OWN_NUMBER or names & R.FILE_NUMBER and not re.search(r"[^\W\d_]", plain)
+            if not own and R.looks_like_study_code(plain if len(R.digits_of(plain)) >= 6 else v):
                 out += self._hit(vrow, s, e, kind, False, "study code")
                 protect.append((vrow, s, e))
                 return out

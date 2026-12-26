@@ -134,3 +134,21 @@ def test_what_looks_like_a_foreign_name():
 def test_surname_alone_after_the_full_name():
     got = _pages("Dün Hans Schröder polikliniğe geldi.", "Kontrol için Schröder yarın aranacak.", "See Page 4", "John Page came.")
     assert got.count("Schröder") == 1 and "Hans Schröder" in got and "Page" not in got
+
+
+@pytest.mark.parametrize("line, value", [
+    ("MRN: 904-82-1175", "904-82-1175"), ("MRN: ABC-123-001", "ABC-123-001"), ("The patient (MRN 904-82-1175) was seen.", "904-82-1175"),
+    ("MRN #: 90-48-21", "90-48-21"), ("Medical Record #: 904-82-1175", "904-82-1175"), ("Chart #: 12-34-56", "12-34-56"),
+    ("Dosya No: 12-34567", "12-34567"), ("Hasta No: 904-82-1175", "904-82-1175"), ("Passport No: U-12-345678", "U-12-345678"),
+    ("SSN: 123-45-4821", "123-45-4821"), ("SSN 123-45-4821 was given", "123-45-4821"),
+    ("Social Security Number: 123 45 4821", "123 45 4821"), ("National ID (Synthetic): XXX-XX-4821", "XXX-XX-4821"),
+    ("T.C. Kimlik No: 123******45", "123******45"), ("Health Insurance No: AB-123-456", "AB-123-456")])
+def test_personal_numbers_with_hyphens(line, value):
+    assert _taped(line) == [value]
+
+
+@pytest.mark.parametrize("line", [
+    "Patient ID: 101-003", "Hasta No: 1001-0203", "Subject No: 905-043", "Protokol No: ABC-123-001", "Protocol #: ABC-123-001",
+    "Dosya No: ABC-123-001", "Screening No: 904-82-1175", "SSN count 12 in 2024", "SSN: XXX-XX-XXXX", "MRN: N/A"])
+def test_study_numbers_stay(line):
+    assert _taped(line) == []

@@ -40,6 +40,7 @@ If hardly a word on a page can be read, the program says so. Cover everything pe
 | Data | How |
 |---|---|
 | Turkish ID number, IBAN | Checksum. In scans also numbers that look misread |
+| Other ID numbers | Label next to them (`SSN`, `National ID`, `NHS Number`), also if a part is hidden: `XXX-XX-4821` |
 | Phone, e-mail | Pattern |
 | Name, relative's name, birth date, address, file and admission numbers | Label next to it or above it (`Hasta Adı Soyadı`, `Adı` and `Soyadı`, `Date of Birth` …) |
 | The same person again | Followed through the whole file: surname alone, capitals, endings (`Yılmaz'ın`), small OCR errors |
@@ -59,7 +60,7 @@ If hardly a word on a page can be read, the program says so. Cover everything pe
 
 | Option | Default | |
 |---|---|---|
-| Tape hospital "Protokol No" | on | In hospital papers it is usually the patient's admission number. A value that looks like a study code (`ABC-123-001`) stays visible either way. |
+| Tape hospital "Protokol No" | on | In hospital papers it is usually the patient's admission number. A value that looks like a study code (`ABC-123-001`) stays visible either way. Next to `MRN`, `Medical Record No`, `Passport No` or an insurance number everything is taped, however it is written. Next to `Hasta No` or `Patient ID` a number such as `101-003` stays visible, because study papers use these labels for the subject number. |
 | Tape names without a label | on | |
 | Tape addresses | on | Off: no address is taped, not even next to a label. They stay marked, so you can tape single ones with a click. |
 | Tape barcodes and QR codes | on | |
@@ -85,17 +86,17 @@ After saving, the finished file is opened again, every page is read by OCR like 
 
 ## Measured on invented documents
 
-200 generated documents of four kinds, made anew for version 0.5.0: discharge letters in Turkish and English, lab reports, consent pages. The rules were written with the same kinds of document, so your own will be harder. Every planted item was checked at its true position on the page.
+200 generated documents of four kinds, made anew for version 0.5.1: discharge letters in Turkish and English, lab reports, consent pages. The rules were written with the same kinds of document, so your own will be harder. Every planted item was checked at its true position on the page.
 
 | Input | Documents | Items covered |
 |---|---|---|
-| Digital PDF | 56 | 364 of 364 |
-| Scan, 300 dpi | 32 | 210 of 210 |
-| Scan, 200 dpi, tilted by up to 0.9 degrees | 80 | 521 of 521 |
-| Poor scan, 150 dpi, tilted, noisy | 32 | 210 of 210 |
-| Phone photo: shadow, tilt up to 6 degrees, dark table, slightly blurred, 1,100 to 4,000 dots high | 56 | 364 of 364. Version 0.3.0, with one text reader, missed 4 of 364 in a similar set |
+| Digital PDF | 56 | 365 of 365 |
+| Scan, 300 dpi | 32 | 208 of 208 |
+| Scan, 200 dpi, tilted by up to 0.9 degrees | 80 | 523 of 523 |
+| Poor scan, 150 dpi, tilted, noisy | 32 | 208 of 208 |
+| Phone photo: shadow, tilt up to 6 degrees, dark table, slightly blurred, 1,100 to 4,000 dots high | 56 | 364 of 364, measured with version 0.5.0. Version 0.3.0, with one text reader, missed 4 of 364 in a similar set |
 
-Of the study codes, subject numbers, dates and doctor names that should stay, 1,125 of 1,128 were still visible in the PDFs and scans. The other three were surnames of doctors that a patient on the same page had too. Scan at 300 dpi if you can: a photo is always the weaker choice.
+Of the study codes, subject numbers, dates and doctor names that should stay, 1,113 of 1,114 were still visible in the PDFs and scans. The other one was the surname of a doctor that a patient on the same page had too. Scan at 300 dpi if you can: a photo is always the weaker choice.
 
 **Turkish and Kurdish names without a label** depend on the list of first names. It was extended in version 0.2.2 and tried on names from three sources that were not used to write it, one invented sentence for each name in a digital PDF:
 
