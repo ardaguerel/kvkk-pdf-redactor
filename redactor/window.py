@@ -1,4 +1,5 @@
 """The program window: Tkinter with the Sun Valley theme and drag and drop."""
+import gc
 import json
 import locale
 import os
@@ -8,15 +9,18 @@ import sys
 import threading
 import tkinter as tk
 import webbrowser
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font, messagebox, ttk
 
 import numpy as np
 import pymupdf
 
 from . import __version__
-from .core import IMAGE_TYPES, Job, NeedPassword
+from .core import Job, NeedPassword, NoAccess
 from .detect import Options
+from .pages import LOCK
+from .pictures import TYPES
 from .pool import Processes
+from .tabs import FAILED, READING, READY, WAITING, WRITING, Strip, Tab
 from .texts import kind, text
 
 try:
@@ -29,7 +33,15 @@ except ImportError:                                # ... and without drag and dr
     TkinterDnD = None
 
 TAPE, KEEP, DRAWN, LOOK = "#d32f2f", "#2e7d32", "#1565c0", "#ef6c00"
-NAVY, DESK, CARD, MUTED = "#1b3a6b", "#e4e8ee", "#ffffff", "#5f6b7a"
+# colours of the window; the boxes on the page keep theirs, because the paper stays white
+LIGHT = {"back": "#fafafa", "text": "#1c1c1c", "title": "#1b3a6b", "desk": "#e4e8ee", "card": "#ffffff", "muted": "#5f6b7a",
+         "edge": "#c5ccd6", "shadow": "#c3cad5", "zone": "#f6f8fb", "dash": "#9aa7b8", "note": "#fff4d6",
+         "tape": TAPE, "keep": KEEP, "drawn": DRAWN, "look": "#c25700",
+         "bar": "#fafafa", "tab": "#eceff3", "tab_over": "#dfe4ea", "tab_now": "#ffffff", "cross": "#c5ccd6"}
+DARK = {"back": "#1c1c1c", "text": "#f0f0f0", "title": "#9cc2ff", "desk": "#121417", "card": "#2a2a2a", "muted": "#a3adba",
+        "edge": "#4a4f57", "shadow": "#000000", "zone": "#1d2126", "dash": "#5d6875", "note": "#3d3420",
+        "tape": "#ff7b7b", "keep": "#7bd47f", "drawn": "#6db3f8", "look": "#ffb04d",
+        "bar": "#1c1c1c", "tab": "#262626", "tab_over": "#333333", "tab_now": "#3a3f46", "cross": "#5a6069"}
 CLOUD = ("google drive", "googledrive", "my drive", "drive'ım", "onedrive", "dropbox", "icloud")
 LINKS = (("CV", "https://ardaguerel.github.io/CV"), ("LinkedIn", "https://www.linkedin.com/in/ardagurel"),
          ("GitHub", "https://github.com/ardaguerel/kvkk-pdf-redactor"))
@@ -45,29 +57,61 @@ def settings_file():
     return os.path.join(base, "KVKK PDF Redactor", "settings.json")
 
 
+def dark_windows():
+    """Does Windows itself use dark windows?"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+    except (ImportError, OSError):
+        return False
+
+
+def of_tab(name, empty=None):
+    """An attribute of the window that belongs to the document in front."""
+    return property(lambda self: getattr(self.tab, name) if self.tab else empty,
+                    lambda self, value: setattr(self.tab, name, value))
+
+
 class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
+    job, page, seen, zoom = of_tab("job"), of_tab("page", 0), of_tab("seen", ()), of_tab("zoom", 1.0)
+    saved, changed = of_tab("saved", False), of_tab("changed", False)
+
+    @property
+    def busy(self):
+        """The document in front is being read or written."""
+        return bool(self.tab) and self.tab.state != READY
+
     def __init__(self, paths=()):
         super().__init__()
         self.withdraw()
         self.pool = Processes()
-        self.job, self.page, self.seen, self.zoom = None, 0, set(), 1.0
-        self.busy, self.queue, self.image, self.start = False, queue.Queue(), None, None
-        self.waiting, self.step = [], None
+        self.tabs, self.tab = [], None              # the open documents and the one in front
+        self.at_work, self.queue = None, queue.Queue()             # the document that is being read or written
+        self.image, self.start, self.step, self.later = None, None, None, None
         s = self._load()
         lang = s.get("lang") or ("tr" if (locale.getlocale()[0] or "").lower().startswith(("tr", "turk")) else "en")
         self.lang = tk.StringVar(value=lang)
         self.v = {k: tk.BooleanVar(value=s.get(k, d)) for k, d in
-                  (("protocol", True), ("names", True), ("codes", True), ("flat", False))}
+                  (("protocol", True), ("names", True), ("addresses", True), ("codes", True), ("flat", False))}
         self.look = tk.BooleanVar(value=False)
         self._keep_text, self._tape_text = "\n".join(s.get("keep", [])), ""
+        self.applied = Options(protocol_no=self.v["protocol"].get(), unlabelled_names=self.v["names"].get(),
+                               addresses=self.v["addresses"].get(), barcodes=self.v["codes"].get(), keep=list(s.get("keep", [])), tape=[])
         self.k = max(self.winfo_fpixels("1i") / 96, 1.0)            # scaling of the screen
+        self.dark = tk.BooleanVar(value=s.get("dark", dark_windows()))
         self._style()
         w, h = min(self.px(1240), self.winfo_screenwidth() - 40), min(self.px(860), self.winfo_screenheight() - 90)
         self.geometry(f"{w}x{h}+{(self.winfo_screenwidth() - w) // 2}+{max((self.winfo_screenheight() - h) // 2 - 20, 0)}")
         self.minsize(self.px(980), self.px(640))
         try:
             self.icon = tk.PhotoImage(file=asset("icon.png"))
-            self.iconphoto(True, self.icon)
+            if os.name == "nt":
+                self.iconbitmap(default=asset("icon.ico"))         # holds a sharp picture for every size
+            else:
+                self.iconphoto(True, self.icon)
+            if self.k < 1.75:
+                self.icon = self.icon.subsample(2)
         except tk.TclError:
             self.icon = None
         self.frame = None
@@ -77,9 +121,21 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         self.bind("<Next>", lambda e: self.go(1))
         self.bind("<Control-o>", lambda e: self.ask_file())
         self.bind("<Control-s>", lambda e: self.save())
+        self.bind("<Control-w>", lambda e: self.close_tab())
+        self.bind("<Control-Tab>", lambda e: self._step_tab(1))
+        for keys in ("<Control-Shift-Tab>", "<Control-ISO_Left_Tab>"):
+            try:
+                self.bind(keys, lambda e: self._step_tab(-1))
+            except tk.TclError:
+                pass
+        for keys in ("<Control-o>", "<Control-Tab>", "<Control-w>"):     # not for the two text fields
+            self.unbind_class("Text", keys)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.deiconify()
-        self.after(60, self._poll)
+        self._title_bar(self)
+        # Python must not tidy up pictures of the window while the background thread is at work: Tk can crash then.
+        gc.disable()
+        self.closed, self.tidy, self.polling = False, 0, self.after(60, self._poll)
         if paths:
             self.after(200, lambda: self.take(paths))
 
@@ -95,14 +151,15 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
     def _load():
         try:
             with open(settings_file(), encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
 
     def _store(self):
         """Saves options and the keep list. Words to tape are never saved: they are personal data."""
         data = {k: v.get() for k, v in self.v.items()}
-        data |= {"lang": self.lang.get(), "keep": self._lines(self.keep)}
+        data |= {"lang": self.lang.get(), "dark": self.dark.get(), "keep": self._lines(self.keep)}
         try:
             os.makedirs(os.path.dirname(settings_file()), exist_ok=True)
             with open(settings_file(), "w", encoding="utf-8") as f:
@@ -111,16 +168,31 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
             pass
 
     def close(self):
-        self.stop = True
+        open_ones = [t.name for t in self.tabs if t.changed]
+        if open_ones and not messagebox.askokcancel(self.t("title"), self.t("unsaved_all", "\n".join(open_ones[:10])), icon="warning"):
+            return
+        for t in self.tabs:
+            t.stop = True
         self._store()
+        self.closed = True
+        self.after_cancel(self.polling)
         self.pool.close()
         self.destroy()
+        gc.collect()
+        gc.enable()
 
     # ------------------------------------------------------------ look
 
     def _style(self):
+        dark = self.dark.get()
+        self.c = DARK if dark else LIGHT
         if sv_ttk:
-            sv_ttk.set_theme("light")
+            sv_ttk.set_theme("dark" if dark else "light")
+            # The theme gives plain Tk widgets its colours a moment later, over the ones set here. So: now, and only once.
+            self.tk.call("configure_colors")
+            self.tk.call("bind", self.winfo_class(), "<<ThemeChanged>>", "")
+        else:
+            self.c = LIGHT
         st = ttk.Style(self)
         base = ("Segoe UI", 10) if os.name == "nt" else ("DejaVu Sans", 9)
         self.f = {"base": base, "bold": (base[0], base[1], "bold"), "small": (base[0], base[1] - 1),
@@ -128,19 +200,41 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         for name in ("TLabel", "TButton", "TCheckbutton", "Accent.TButton", "Switch.TCheckbutton", "Treeview", "Toolbutton"):
             st.configure(name, font=base)
         st.configure("Treeview", rowheight=self.px(25))
-        st.configure("Note.TLabel", font=self.f["small"], foreground=MUTED)
+        st.configure("Note.TLabel", font=self.f["small"], foreground=self.c["muted"])
         st.configure("Head.TLabel", font=self.f["bold"])
-        self.configure(background=ttk.Style(self).lookup("TFrame", "background") or "#fafafa")
+        self.configure(background=st.lookup("TFrame", "background") or self.c["back"])
+
+    def _title_bar(self, window):
+        """Windows draws the title bar itself and has to be told that it should be dark."""
+        if os.name != "nt":
+            return
+        import ctypes
+        try:
+            window.update_idletasks()
+            handle = ctypes.windll.user32.GetParent(window.winfo_id())
+            value = ctypes.c_int(int(self.dark.get()))
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(handle, 20, ctypes.byref(value), ctypes.sizeof(value))
+        except (OSError, AttributeError):
+            pass
+
+    def _switch_look(self):
+        self.dark.set(not self.dark.get())
+        self._style()
+        self._build()
+        self._title_bar(self)
+        self._store()
 
     def _field(self, parent, content):
         """A text box with a thin frame, in the style of the theme."""
-        edge = tk.Frame(parent, background="#c5ccd6")
+        c = self.c
+        edge = tk.Frame(parent, background=c["edge"])
         w = tk.Text(edge, height=2, width=10, font=self.f["base"], relief="flat", borderwidth=0, padx=6, pady=4,
-                    background=CARD, highlightthickness=0, undo=True)
+                    background=c["card"], foreground=c["text"], insertbackground=c["text"], selectbackground=DRAWN,
+                    selectforeground="#ffffff", highlightthickness=0, undo=True)
         w.insert("1.0", content)
         w.pack(fill="x", padx=1, pady=1)
-        w.bind("<FocusIn>", lambda e: edge.configure(background=DRAWN))
-        w.bind("<FocusOut>", lambda e: edge.configure(background="#c5ccd6"))
+        w.bind("<FocusIn>", lambda e: edge.configure(background=c["drawn"]))
+        w.bind("<FocusOut>", lambda e: edge.configure(background=c["edge"]))
         edge.pack(fill="x", pady=(2, 0))
         return w
 
@@ -148,7 +242,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         if self.frame:
             self._keep_text, self._tape_text = self.keep.get("1.0", "end-1c"), self.tape.get("1.0", "end-1c")
             self.frame.destroy()
-        self.title(self.t("title"))
+        self._title()
         p = self.px
         f = self.frame = ttk.Frame(self, padding=(p(12), p(10), p(12), p(6)))
         f.pack(fill="both", expand=True)
@@ -162,10 +256,12 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         self.b_save = ttk.Button(bar, text=self.t("save"), command=self.save,
                                  style="Accent.TButton" if sv_ttk else "TButton")
         self.b_save.pack(side="left", padx=p(8))
-        self.b_next = ttk.Button(bar, command=self.next_file)
         ttk.Button(bar, text=self.t("lang"), command=self._switch).pack(side="right")
+        if sv_ttk:
+            ttk.Button(bar, text=self.t("to_light" if self.dark.get() else "to_dark"),
+                       command=self._switch_look).pack(side="right", padx=p(8))
         ttk.Checkbutton(bar, text=self.t("look"), variable=self.look, command=self.show,
-                        style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton").pack(side="right", padx=p(16))
+                        style="Switch.TCheckbutton" if sv_ttk else "TCheckbutton").pack(side="right", padx=p(10))
         ttk.Button(bar, text="+", width=2, command=lambda: self.scale(1.2)).pack(side="right")
         self.l_zoom = ttk.Label(bar, width=6, anchor="center")
         self.l_zoom.pack(side="right")
@@ -183,7 +279,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         box = ttk.Frame(side, padding=p(12), style="Card.TFrame" if sv_ttk else "TFrame")
         box.grid(row=0, column=0, sticky="ew")
         ttk.Label(box, text=self.t("options"), style="Head.TLabel").pack(anchor="w", pady=(0, p(4)))
-        for key, note in (("protocol", "o_protocol_note"), ("names", None), ("codes", None), ("flat", "o_flat_note")):
+        for key, note in (("protocol", "o_protocol_note"), ("names", None), ("addresses", "o_addresses_note"), ("codes", None), ("flat", "o_flat_note")):
             ttk.Checkbutton(box, text=self.t("o_" + key), variable=self.v[key],
                             command=self.refresh if key != "flat" else lambda: None).pack(anchor="w")
             if note:
@@ -202,9 +298,9 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         self.tree = ttk.Treeview(lst, columns=("p", "k", "t"), show="tree", selectmode="browse", height=4)
         for col, width, grow in (("#0", 40, False), ("p", 26, False), ("k", 92, False), ("t", 110, True)):
             self.tree.column(col, width=p(width), minwidth=p(20), stretch=grow)
-        self.tree.tag_configure("on", foreground=TAPE)
-        self.tree.tag_configure("off", foreground=KEEP)
-        self.tree.tag_configure("mine", foreground=DRAWN)
+        self.tree.tag_configure("on", foreground=self.c["tape"])
+        self.tree.tag_configure("off", foreground=self.c["keep"])
+        self.tree.tag_configure("mine", foreground=self.c["drawn"])
         sb = ttk.Scrollbar(lst, command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.grid(row=1, column=0, sticky="nsew")
@@ -214,14 +310,19 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
 
         mid = ttk.Frame(f)
         mid.grid(row=1, column=1, sticky="nsew")
-        mid.rowconfigure(1, weight=1)
+        mid.rowconfigure(3, weight=1)
         mid.columnconfigure(0, weight=1)
+        self.strip = Strip(mid, p, self.f["base"], self.c, self.select, self.close_tab, self.ask_file)
+        self.strip.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, p(6)))
+        self.l_note = tk.Label(mid, background=self.c["note"], foreground=self.c["text"], font=self.f["small"], anchor="w",
+                               justify="left", padx=p(8), pady=p(4))
+        self.l_note.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, p(6)))
         legend = self.legend = ttk.Frame(mid)
-        legend.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, p(6)))
+        legend.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, p(6)))
         for colour, key in ((TAPE, "l_tape"), (KEEP, "l_keep"), (LOOK, "l_look"), (DRAWN, "l_drawn")):
             tk.Frame(legend, background=colour, width=p(12), height=p(12)).pack(side="left", padx=(0, p(5)))
             ttk.Label(legend, text=self.t(key), style="Note.TLabel").pack(side="left", padx=(0, p(16)))
-        c = self.canvas = tk.Canvas(mid, background=DESK, highlightthickness=0)
+        c = self.canvas = tk.Canvas(mid, background=self.c["desk"], highlightthickness=0)
         vs, hs = ttk.Scrollbar(mid, command=c.yview), ttk.Scrollbar(mid, orient="horizontal", command=c.xview)
 
         def fitting(bar):                          # a scrollbar is only there when it is needed
@@ -231,9 +332,9 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
             return put
 
         c.configure(yscrollcommand=fitting(vs), xscrollcommand=fitting(hs))
-        c.grid(row=1, column=0, sticky="nsew")
-        vs.grid(row=1, column=1, sticky="ns")
-        hs.grid(row=2, column=0, sticky="ew")
+        c.grid(row=3, column=0, sticky="nsew")
+        vs.grid(row=3, column=1, sticky="ns")
+        hs.grid(row=4, column=0, sticky="ew")
         c.bind("<ButtonPress-1>", self._down)
         c.bind("<B1-Motion>", self._move)
         c.bind("<ButtonRelease-1>", self._up)
@@ -242,7 +343,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         c.bind("<Control-MouseWheel>", lambda e: self.scale(1.1 if e.delta > 0 else 1 / 1.1))
         c.bind("<Button-4>", lambda e: c.yview_scroll(-1, "units"))
         c.bind("<Button-5>", lambda e: c.yview_scroll(1, "units"))
-        c.bind("<Configure>", lambda e: self.show() if not self.job or self.busy else None)
+        c.bind("<Configure>", lambda e: self._resized())
 
         low = ttk.Frame(f)
         low.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(p(8), 0))
@@ -251,13 +352,23 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         about.bind("<Button-1>", lambda e: self.about())
         self.status = ttk.Label(low, style="Note.TLabel")
         self.status.pack(side="left")
+        self.step = None
         self.show()
-        self._show_queue()
+
+    def _resized(self):
+        """Draws again once the size of the window has settled."""
+        if self.later:
+            self.after_cancel(self.later)
+        self.later = self.after(60, self._settled)
+
+    def _settled(self):
+        self.later = None
+        self.l_note.configure(wraplength=max(self.canvas.winfo_width() - self.px(20), 200))
+        self.show()
 
     def _switch(self):
-        if not self.busy:
-            self.lang.set("en" if self.lang.get() == "tr" else "tr")
-            self._build()
+        self.lang.set("en" if self.lang.get() == "tr" else "tr")
+        self._build()
 
     def _dialog(self, title):
         d = tk.Toplevel(self)
@@ -277,6 +388,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         y = self.winfo_rooty() + (self.winfo_height() - d.winfo_reqheight()) // 3
         d.geometry(f"+{max(x, 0)}+{max(y, 0)}")
         d.deiconify()
+        self._title_bar(d)
         d.lift()
         d.focus_set()
 
@@ -286,7 +398,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         if self.icon:
             ttk.Label(b, image=self.icon).pack()
         ttk.Label(b, text=f"{self.t('title')} {__version__}", font=self.f["title"]).pack(pady=(p(10), p(2)))
-        ttk.Label(b, text="Arda GÜREL", font=self.f["title"], foreground=NAVY).pack()
+        ttk.Label(b, text="Arda GÜREL", font=self.f["title"], foreground=self.c["title"]).pack()
         row = ttk.Frame(b)
         row.pack(pady=p(8))
         for name, url in LINKS:
@@ -297,11 +409,38 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         self._present(d)
         return d
 
+    def _ask_password(self, name):
+        """A small window for the password of a protected PDF. None if the user gives up."""
+        d, b = self._dialog(self.t("title"))
+        given = []
+        ttk.Label(b, text=self.t("password", name), wraplength=self.px(380)).pack(anchor="w")
+        field = ttk.Entry(b, show="•", width=36, font=self.f["base"])
+        field.pack(fill="x", pady=self.px(12))
+
+        def take(_=None):
+            given.append(field.get())
+            d.destroy()
+
+        row = ttk.Frame(b)
+        row.pack(anchor="e")
+        ttk.Button(row, text=self.t("cancel"), command=d.destroy).pack(side="left", padx=self.px(6))
+        ttk.Button(row, text="OK", command=take, style="Accent.TButton" if sv_ttk else "TButton").pack(side="left")
+        field.bind("<Return>", take)
+        self._present(d)
+        d.grab_set()
+        field.focus_set()
+        self.wait_window(d)
+        return given[0] if given else None
+
+    def _title(self):
+        name = self.tab.name + " – " if self.tab else ""
+        self.title(name + self.t("title"))
+
     @staticmethod
     def _lines(widget):
         return [x.strip() for x in widget.get("1.0", "end").splitlines() if x.strip()]
 
-    # ------------------------------------------------------------ files: dropped, chosen, waiting
+    # ------------------------------------------------------------ files: dropped or chosen
 
     def _accept_drops(self):
         self.drops = False
@@ -322,166 +461,260 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         return e.action
 
     def _hover(self, on):
-        self.canvas.itemconfigure("zone", outline=DRAWN if on else "#9aa7b8", width=self.px(3 if on else 2))
+        self.canvas.itemconfigure("zone", outline=self.c["drawn" if on else "dash"], width=self.px(3 if on else 2))
 
     def take(self, paths):
-        """Opens the first file; the others wait until it is done."""
+        """Opens every file in a tab of its own. They are read one after the other, in the background."""
         self._hover(False)
-        good = [p for p in paths if p.lower().endswith((".pdf",) + IMAGE_TYPES) and os.path.isfile(p)]
-        bad = [os.path.basename(p) for p in paths if p not in good]
-        self.waiting += good
-        if good and not self.busy and (self.job is None or len(good) == 1 or self.saved):
-            self.next_file()
-        self._show_queue()
+        good = [os.path.abspath(p) for p in paths if p.lower().endswith((".pdf",) + TYPES) and os.path.isfile(p)]
+        bad = [os.path.basename(p) for p in paths if os.path.abspath(p) not in good]
+        first = None
+        for p in dict.fromkeys(good):
+            tab = next((t for t in self.tabs if os.path.normcase(t.path) == os.path.normcase(p)), None)
+            if not tab:                            # a file that is open already only comes to the front
+                tab = Tab(p)
+                self.tabs.append(tab)
+            first = first or tab
+        if first:
+            self.select(first)
+            self._go_on()
         if bad:
             messagebox.showwarning(self.t("title"), self.t("wrong_type", "\n".join(bad[:8])))
 
-    def next_file(self):
-        if self.waiting and not self.busy:
-            path = self.waiting.pop(0)
-            self._show_queue()
-            self.open(path)
-
-    def _show_queue(self):
-        if self.waiting:
-            self.b_next.configure(text=self.t("queue", len(self.waiting)))
-            self.b_next.pack(side="left")
-        else:
-            self.b_next.pack_forget()
-
     def ask_file(self):
-        if self.busy:
-            return
-        p = filedialog.askopenfilenames(filetypes=[("PDF, JPG, PNG, TIFF", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.bmp"),
-                                                   ("*", "*.*")])
+        types = " ".join("*" + x for x in (".pdf",) + TYPES)
+        p = filedialog.askopenfilenames(filetypes=[(self.t("drop_types"), types), ("*", "*.*")])
         if p:
             self.take(p)
 
+    # ------------------------------------------------------------ tabs
+
+    def select(self, tab):
+        """Brings a document to the front."""
+        if self.tab and self.tab is not tab:
+            self.tab.view = self.canvas.xview()[0], self.canvas.yview()[0]
+        same, self.tab = self.tab is tab, tab
+        self.start = None
+        self._drop_card()
+        if tab and tab.state == READY and tab.job.options != self.applied:
+            self._find(tab)
+        self._title()
+        self.show()
+        if tab and not same:
+            self.canvas.xview_moveto(tab.view[0])
+            self.canvas.yview_moveto(tab.view[1])
+        if tab and tab.result and tab.state == READY:
+            self._saved(tab)
+
+    def _step_tab(self, step):
+        if self.tab:
+            self.select(self.tabs[(self.tabs.index(self.tab) + step) % len(self.tabs)])
+        return "break"
+
+    def close_tab(self, tab=None):
+        """Closes a document. Asks before boxes and clicks that were not saved are lost."""
+        tab = tab or self.tab
+        if not tab or tab.changed and not messagebox.askokcancel(self.t("title"), self.t("unsaved", tab.name), icon="warning"):
+            return
+        tab.stop = True                            # if it is being read, that ends now
+        with LOCK:                                 # frees the document
+            tab.job = None
+        n = self.tabs.index(tab)
+        self.tabs.remove(tab)
+        if tab is self.tab:
+            self.tab = None
+            self.select(self.tabs[min(n, len(self.tabs) - 1)] if self.tabs else None)
+        else:
+            self._strip()
+
+    def _strip(self):
+        self.strip.show(self.tabs, self.tab)
+        (self.strip.grid if self.tabs else self.strip.grid_remove)()
+
     # ------------------------------------------------------------ background work
 
-    def _work(self, job, done):
-        """Runs job(progress) in a thread. The window does not touch the PDF while it runs."""
-        self.busy, self.stop, self.step = True, False, None
-        for b in (self.b_open, self.b_save, self.b_next):
-            b.state(["disabled"])
-
-        def progress(n, total):
-            self.queue.put(("progress", n, total))
-            return not self.stop
+    def _go_on(self):
+        """Starts the next piece of work: first what is to be saved, then the document in front, then the others."""
+        if self.at_work:
+            return
+        todo = [t for t in self.tabs if t.state == WRITING] or [t for t in self.tabs if t.state == WAITING]
+        if not todo:
+            return
+        tab = self.tab if self.tab in todo else todo[0]
+        self.at_work, tab.stop, tab.done = tab, False, (0, 0)
+        if tab.state == WAITING:
+            tab.state, work = READING, self._read
+        else:
+            work = self._write
+        self._strip()
 
         def run():
             try:
-                self.queue.put(("done", done, job(progress)))
+                self.queue.put(("done", tab, work(tab)))
             except Exception as e:                 # shown to the user, never swallowed
-                self.queue.put(("error", e))
+                self.queue.put(("error", tab, e))
 
         threading.Thread(target=run, daemon=True).start()
 
-    def _progress(self, n, total):
+    def _progress_of(self, tab):
+        def progress(n, total):
+            self.queue.put(("progress", tab, (n, total)))
+            return not tab.stop
+        return progress
+
+    def _read(self, tab):
+        """Runs in the background. The first page can be seen at once, the marks follow."""
+        job = Job(tab.path, tab.password, self.pool)
+        self.queue.put(("opened", tab, job))
+        if job.read(self._progress_of(tab)):
+            job.find(self.applied)
+            return job
+        return None
+
+    def _write(self, tab):
+        return tab.job.save(progress=self._progress_of(tab), **tab.how)
+
+    def _card(self):
         """A card in the middle of the page area with bar and cancel button."""
-        c, p = self.canvas, self.px
+        c, p, tab = self.canvas, self.px, self.tab
         if self.step is None:
             card = ttk.Frame(c, padding=p(20), style="Card.TFrame" if sv_ttk else "TFrame")
+            self.card = card
             self.step = (ttk.Label(card, font=self.f["bold"], anchor="center", width=34),
                          ttk.Progressbar(card, length=p(280)))
             self.step[0].pack()
             self.step[1].pack(pady=p(12))
             ttk.Button(card, text=self.t("cancel"), command=self._cancel).pack()
             c.create_window(c.canvasx(c.winfo_width() / 2), c.canvasy(c.winfo_height() / 2), window=card, tags="card")
+        n, total = tab.done
         half = total // 2
-        if self.mode == "reading":
+        if tab.state == WAITING or not total:
+            self.step[0].configure(text=self.t("waits" if self.at_work is not tab else "opening"))
+            self.step[1].configure(maximum=1, value=0)
+            return
+        if tab.state == READING:
             words, now, of = self.t("reading"), n, total
         else:
             words, now, of = (self.t("writing"), n, half) if n < half else (self.t("checking"), n - half, half)
         self.step[0].configure(text=f"{words}: {min(now + 1, of)} / {of}")
         self.step[1].configure(maximum=max(total, 1), value=max(n, 0.03 * total))
 
+    def _drop_card(self):
+        if self.step:
+            self.card.destroy()
+        self.canvas.delete("card")
+        self.step = None
+
     def _cancel(self):
-        self.stop = True
+        """Stops reading or writing the document in front."""
+        tab = self.tab
+        if tab and tab.state == WRITING:
+            tab.stop = True
+            if self.at_work is not tab:            # it had not started yet
+                tab.state = READY
+                self.select(tab)
+        elif tab and tab.busy:
+            self.close_tab(tab)
 
     def _poll(self):
+        moved = None
         try:
             while True:
-                m = self.queue.get_nowait()
-                if m[0] == "progress":
-                    self._progress(m[1], m[2])
-                    continue
-                self.busy, self.step = False, None
-                self.canvas.delete("card")
-                for b in (self.b_open, self.b_save, self.b_next):
-                    b.state(["!disabled"])
-                if m[0] == "done":
-                    m[1](m[2])
-                elif isinstance(m[1], PermissionError):
-                    messagebox.showwarning(self.t("title"), self.t("in_use"))
+                what, tab, value = self.queue.get_nowait()
+                if what == "progress":
+                    tab.done, moved = value, tab
+                elif what == "opened":
+                    tab.job = value
+                    if tab is self.tab:
+                        self.show()
                 else:
-                    messagebox.showerror(self.t("title"), self.t("failed", m[1]))
+                    self.at_work = None
+                    if tab in self.tabs:
+                        (self._finished if what == "done" else self._failed)(tab, value)
+                    self._go_on()
         except queue.Empty:
-            pass
-        self.after(60, self._poll)
+            if moved in self.tabs:
+                self._strip()
+                if moved is self.tab and moved.busy:
+                    self._card()
+        finally:                                   # also after an error, or no file would ever be finished again
+            if not self.closed:
+                self.tidy = (self.tidy + 1) % 100
+                if self.tidy == 0 and LOCK.acquire(blocking=False):                # every six seconds
+                    gc.collect()
+                    LOCK.release()
+                self.polling = self.after(60, self._poll)
 
-    # ------------------------------------------------------------ open and find
+    def _finished(self, tab, value):
+        if tab.state == WRITING:
+            tab.result = value
+            if value:
+                tab.saved, tab.changed = value.ok, False
+        tab.state = READY
+        if tab is self.tab:
+            self.select(tab)
+        else:
+            self._strip()
 
-    saved = False
-    mode = "reading"
-
-    def open(self, path):
-        password = None
-        while True:
-            try:
-                job = Job(path, password, self.pool)
-                break
-            except NeedPassword:
-                password = simpledialog.askstring(self.t("title"), self.t("password"), show="*", parent=self)
-                if password is None:
+    def _failed(self, tab, e):
+        writing = tab.state == WRITING
+        tab.state = READY if writing else FAILED
+        if isinstance(e, NeedPassword):
+            if tab.password is None or messagebox.askretrycancel(self.t("title"), self.t("wrong_password")):
+                tab.password = self._ask_password(tab.name)
+                if tab.password is not None:
+                    tab.state = WAITING
+                    self.show()
                     return
-            except Exception as e:
-                messagebox.showerror(self.t("title"), self.t("bad_file", e))
-                return
+            self.close_tab(tab)
+            return
+        if not writing:                            # the tab stays and says why
+            tab.job, tab.error = None, self.t("bad_file", e)
+        if tab is self.tab or writing:
+            self.select(tab)
+        else:
+            self._strip()
+        if isinstance(e, NoAccess):
+            self._other_folder()
+        elif isinstance(e, PermissionError) and writing:
+            messagebox.showwarning(self.t("title"), self.t("in_use"))
+        elif writing:
+            messagebox.showerror(self.t("title"), self.t("failed", e))
 
-        before = self.job, self.page, self.seen, self.saved
-        self.job, self.page, self.seen, self.saved, self.mode = job, 0, set(), False, "reading"
-        self._fit()
-        self.show()                                # the first page is there at once, the marks follow
-
-        def ready(ok):
-            if not ok:
-                self.job, self.page, self.seen, self.saved = before
-                self.show()
-                return
-            job.find(self.options())
-            self._fit()
-            self.show()
-            self.title(f"{os.path.basename(path)} – {self.t('title')}")
-            notes = []
-            if job.signed:
-                notes.append(self.t("signed"))
-            if any(x in os.path.abspath(path).lower() for x in CLOUD):
-                notes.append(self.t("cloud"))
-            if notes:
-                messagebox.showinfo(self.t("title"), "\n\n".join(notes))
-
-        self._work(job.read, ready)
+    # ------------------------------------------------------------ find
 
     def options(self):
         return Options(protocol_no=self.v["protocol"].get(), unlabelled_names=self.v["names"].get(),
-                       barcodes=self.v["codes"].get(), keep=self._lines(self.keep), tape=self._lines(self.tape))
+                       addresses=self.v["addresses"].get(), barcodes=self.v["codes"].get(), keep=self._lines(self.keep), tape=self._lines(self.tape))
+
+    def _find(self, tab):
+        """Applies the options to one document. A saved copy counts only while the tapes stay the same."""
+        def tapes():
+            return {(h.key(), h.text) for h in tab.job.all_hits() if h.tape}
+
+        before = tapes()
+        tab.job.find(self.applied)
+        if tapes() != before:
+            tab.saved = False
 
     def refresh(self):
-        if self.job and not self.busy:
-            self.job.find(self.options())
+        """New options count for every open document; the others follow when they come to the front."""
+        self.applied = self.options()
+        if self.tab and self.tab.state == READY:
+            self._find(self.tab)
             self.show()
 
     # ------------------------------------------------------------ show
 
     def _fit(self):
         self.update_idletasks()
-        r = self.job.doc[self.page].rect
-        self.zoom = max(0.5, min((self.canvas.winfo_width() - self.px(48)) / r.width, 1.7 * self.k))
+        with LOCK:
+            r = self.job.doc[self.page].rect
+        self.zoom = max(0.2, min((self.canvas.winfo_width() - self.px(48)) / r.width, 1.7 * self.k))
 
     def scale(self, f):
         if self.job and not self.busy:
-            self.zoom = max(0.4, min(self.zoom * f, 5))
+            self.zoom, self.tab.fits = max(0.2, min(self.zoom * f, 5)), False
             self.show()
 
     def go(self, step):
@@ -497,37 +730,68 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         x, y = w // 2, h // 2
         bw, bh = min(p(520), w - p(60)), min(p(330), h - p(60))
         c.configure(cursor="hand2", scrollregion=(0, 0, w, h))
-        c.create_rectangle(x - bw // 2, y - bh // 2, x + bw // 2, y + bh // 2, fill="#f6f8fb", outline="#9aa7b8",
+        c.create_rectangle(x - bw // 2, y - bh // 2, x + bw // 2, y + bh // 2, fill=self.c["zone"], outline=self.c["dash"],
                            width=p(2), dash=(8, 6), tags="zone")
         if self.icon:
             c.create_image(x, y - p(70), image=self.icon)
-        c.create_text(x, y + p(22), text=self.t("drop"), font=self.f["big"], fill=NAVY)
-        c.create_text(x, y + p(56), text=self.t("drop_or"), font=self.f["base"], fill=MUTED)
-        c.create_text(x, y + p(80), text=self.t("drop_types"), font=self.f["small"], fill=MUTED)
-        c.create_text(x, y + bh // 2 + p(20), text=self.t("drop_note"), font=self.f["small"], fill=MUTED)
+        c.create_text(x, y + p(22), text=self.t("drop"), font=self.f["big"], fill=self.c["title"])
+        c.create_text(x, y + p(56), text=self.t("drop_or"), font=self.f["base"], fill=self.c["muted"])
+        c.create_text(x, y + p(80), text=self.t("drop_types"), font=self.f["small"], fill=self.c["muted"])
+        c.create_text(x, y + bh // 2 + p(20), text=self.t("drop_note"), font=self.f["small"], fill=self.c["muted"])
 
     def show(self):
-        c = self.canvas
+        """Draws the document in front, or the start page."""
+        c, tab = self.canvas, self.tab
+        self._strip()
+        ready = bool(tab) and tab.state == READY
+        self.b_save.state(["!disabled" if ready else "disabled"])
+        notes = self._notes(tab) if ready else []
+        self.l_note.configure(text="\n".join(notes))
+        (self.l_note.grid if notes else self.l_note.grid_remove)()
         c.delete("page")
         if not self.job:
+            self._drop_card()
             c.delete("all")
             self.l_page.configure(text="")
             self.l_zoom.configure(text="")
+            self.status.configure(text="")
+            self.l_found.configure(text=self.t("found"))
+            self.tree.delete(*self.tree.get_children())
             self.legend.grid_remove()
-            self._empty()
+            c.configure(cursor="", scrollregion=(0, 0, 1, 1))
+            if not tab:
+                self._empty()
+            elif tab.state == FAILED:
+                c.create_text(c.winfo_width() // 2, c.winfo_height() // 2, text=tab.error, font=self.f["base"], justify="center",
+                              fill=self.c["look"], width=self.px(460))
+            else:
+                self._card()
             return
-        if self.busy and self.step:
-            return
+        self._drop_card()
         c.delete("all")
         self.legend.grid()
+        if tab.fits:
+            self._fit()
+        with LOCK:
+            self._page(c, ready)
+        if not ready:
+            self._card()
+
+    def _notes(self, tab):
+        """What the user should know about this file."""
+        out = [self.t("signed")] if tab.job.signed else []
+        if any(x in tab.path.lower() for x in CLOUD):
+            out.append(self.t("cloud"))
+        return out
+
+    def _page(self, c, ready):
         z, page = self.zoom, self.job.doc[self.page]
         pix = page.get_pixmap(matrix=pymupdf.Matrix(z, z), alpha=False)
-        ready = len(self.job.info) == len(self.job) and self.job.detector is not None
         self.image = tk.PhotoImage(data=self._tinted(pix, z) if ready and not self.look.get() else pix.tobytes("ppm"))
         m = self.px(14)                            # the page lies on the desk with a margin and a shadow
         self.dx = dx = max((c.winfo_width() - pix.w) // 2, m)
         self.dy = dy = m
-        c.create_rectangle(dx + 3, dy + 4, dx + pix.w + 4, dy + pix.h + 5, fill="#c3cad5", outline="")
+        c.create_rectangle(dx + 3, dy + 4, dx + pix.w + 4, dy + pix.h + 5, fill=self.c["shadow"], outline="")
         c.create_image(dx, dy, image=self.image, anchor="nw")
         c.configure(cursor="crosshair", scrollregion=(0, 0, max(pix.w + 2 * dx, c.winfo_width()), pix.h + 2 * m))
         self.l_page.configure(text=f"{self.t('page')} {self.page + 1} / {len(self.job)}")
@@ -542,7 +806,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
             c.create_rectangle(dx + (r.x0 - grow) * z, dy + (r.y0 - grow) * z,
                                dx + (r.x1 + grow) * z, dy + (r.y1 + grow) * z, **how)
 
-        gaps = [r for n, _, r in self.job.open_labels() if n == self.page]
+        gaps = [r for n, _, r in self.job.open_labels() + self.job.unclear() if n == self.page]
         if self.look.get():
             for r, _ in self.job.tapes(self.page):
                 draw(r, fill="black", outline="black")
@@ -555,12 +819,13 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
                         draw(r, 1, outline=KEEP, width=2, dash=(4, 3))
             for r in gaps:
                 draw(r, 2, outline=LOOK, width=3)
-        note = (self.t("coarse", info.coarse) if info.coarse else self.t("turned") if info.turn else
+        note = (self.t("unread") if info.unread else self.t("coarse", info.coarse) if info.coarse else
+                self.t("print_only") if info.print_only else self.t("turned") if info.turn else
                 self.t("gap") if gaps else self.t("help"))
-        warn = bool(info.coarse or gaps)
+        warn = bool(info.unread or info.coarse or info.print_only or gaps)
         self.status.configure(text=f"{note}      {self.t('seen', len(self.seen), len(self.job))}"
                                    + (f"  ·  {self.t('scanned')}" if info.scanned else ""),
-                              foreground=LOOK if warn else MUTED)
+                              foreground=self.c["look" if warn else "muted"])
         self._fill_tree()
 
     def _tinted(self, pix, z):
@@ -611,7 +876,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
             self.job.manual.remove(h)
         else:
             h.tape, h.changed = not h.tape, True
-        self.saved = False
+        self.saved, self.changed = False, True
         self.show()
 
     def _at(self, e):
@@ -627,7 +892,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
 
     def _down(self, e):
         self.start = self._at(e) if self.job and not self.busy else None
-        if not self.job and not self.busy:
+        if not self.tab:
             self.ask_file()
 
     def _move(self, e):
@@ -646,7 +911,7 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
             r &= self.job.doc[self.page].rect
             if not r.is_empty:
                 self.job.add_box(self.page, r)
-                self.saved = False
+                self.saved, self.changed = False, True
                 self.show()
         else:
             h = self._hit(x1, y1)
@@ -662,19 +927,23 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
     # ------------------------------------------------------------ save
 
     def save(self):
-        if not self.job or self.busy or self.job.detector is None:
+        if not self.job or self.busy:
             return
 
         def ask(message):
             return messagebox.askyesno(self.t("title"), message, icon="warning")
 
+        if self.applied != self.options():         # words were typed, but the button was not pressed
+            self.refresh()
         lang = self.lang.get()
         unseen = [str(n + 1) for n in range(len(self.job)) if n not in self.seen]
         if unseen and not ask(self.t("unseen", ", ".join(unseen[:20]))):
             return
-        gaps = [f"{self.t('page')} {n + 1}: {kind('coarse', lang)} {p.coarse} dpi"
+        gaps = [f"{self.t('page')} {n + 1}: {kind('coarse', lang)}"
                 for n, p in enumerate(self.job.info) if p.coarse]
-        gaps += [f"{self.t('page')} {n + 1}: {kind(k, lang)}" for n, k, _ in self.job.open_labels()]
+        gaps += [f"{self.t('page')} {n + 1}: {kind(k, lang)}" for k in ("print_only", "unread")
+                 for n, p in enumerate(self.job.info) if getattr(p, k)]
+        gaps += [f"{self.t('page')} {n + 1}: {kind(k, lang)}" for n, k, _ in self.job.open_labels() + self.job.unclear()]
         if gaps and not ask(self.t("gaps", "\n".join(gaps[:12]))):
             return
         if not any(h.tape for h in self.job.all_hits()) and not ask(self.t("nothing")):
@@ -684,26 +953,33 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         if os.path.exists(target) and target not in self.job.written and \
                 not messagebox.askokcancel(self.t("title"), self.t("replace", target)):
             return
-        flat, bad, job = self.v["flat"].get(), self.t("bad"), self.job
         self._store()
-        self.mode = "writing"
-        self._work(lambda progress: job.save(flatten=flat, progress=progress, label=label, bad=bad), self._saved)
-
-    def _saved(self, r):
+        self.tab.how = {"flatten": self.v["flat"].get(), "label": label, "bad": self.t("bad")}
+        self.tab.state, self.tab.done = WRITING, (0, 0)
         self.show()
-        if r is None:
-            return
-        self.saved = r.ok
+        self._go_on()
+
+    def _other_folder(self):
+        """The folder of the original is read-only, for example on a network drive."""
+        if messagebox.askokcancel(self.t("title"), self.t("no_access", self.job.folder), icon="warning"):
+            folder = filedialog.askdirectory(parent=self, mustexist=True)
+            if folder:
+                self.job.folder = os.path.normpath(folder)
+                self.save()
+
+    def _saved(self, tab):
+        """Says how saving went. For a document in the background this waits until it comes to the front."""
+        r, tab.result = tab.result, None
         p, lang = self.px, self.lang.get()
         d, b = self._dialog(self.t("title"))
-        colour = KEEP if r.ok else TAPE
+        colour = self.c["keep" if r.ok else "tape"]
         ttk.Label(b, text=self.t("pass_title" if r.ok else "fail_title"), font=self.f["title"], foreground=colour,
                   wraplength=p(470)).pack(anchor="w")
         ttk.Label(b, text=self.t("pass" if r.ok else "fail"), wraplength=p(470)).pack(anchor="w", pady=(p(6), p(10)))
         if not r.ok:
             rows = [f"{self.t('page')} {n}: {kind(k, lang)} {kind(m, lang)}" if n else f"{self.t('file')}: {kind(k, lang)}"
                     for n, k, m in r.left]
-            ttk.Label(b, text="\n".join(rows[:12]), foreground=TAPE, wraplength=p(470)).pack(anchor="w", pady=(0, p(10)))
+            ttk.Label(b, text="\n".join(rows[:12]), foreground=self.c["tape"], wraplength=p(470)).pack(anchor="w", pady=(0, p(10)))
         ttk.Label(b, text=r.path, style="Note.TLabel", wraplength=p(470)).pack(anchor="w")
         if self.job.stem()[1]:
             ttk.Label(b, text=self.t("file_name"), style="Note.TLabel", wraplength=p(470)).pack(anchor="w", pady=(p(8), 0))
@@ -714,9 +990,10 @@ class Window(tk.Tk, *([TkinterDnD.DnDWrapper] if TkinterDnD else [])):
         row.pack(anchor="e", pady=(p(18), 0))
         ttk.Button(row, text=self.t("show_file"), command=lambda: self._reveal(r.path, False)).pack(side="left")
         ttk.Button(row, text=self.t("show_folder"), command=lambda: self._reveal(r.path, True)).pack(side="left", padx=p(6))
-        if self.waiting and r.ok:
-            ttk.Button(row, text=self.t("queue", len(self.waiting)),
-                       command=lambda: (d.destroy(), self.next_file())).pack(side="left", padx=(0, p(6)))
+        left = [t for t in self.tabs if t is not tab and not t.saved and t.state != FAILED]
+        if left and r.ok:
+            ttk.Button(row, text=self.t("next", len(left)),
+                       command=lambda: (d.destroy(), self.select(left[0]) if left[0] in self.tabs else None)).pack(side="left", padx=(0, p(6)))
         ttk.Button(row, text=self.t("close"), command=d.destroy,
                    style="Accent.TButton" if sv_ttk else "TButton").pack(side="left")
         self.result = d

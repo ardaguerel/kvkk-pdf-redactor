@@ -2,17 +2,23 @@
 import os
 import re
 import sys
+import threading
 import unicodedata
 from statistics import median
 
 import numpy as np
 import pymupdf
+from PIL import Image
 import zxingcpp
 
+from .pictures import even
+from .reader import READABLE, read_picture
 from .rules import fold
 
 OCR_DPI = 300
+LOCK = threading.RLock()         # MuPDF works for one thread at a time: the window and the reader take turns
 LANGUAGES = "tur+eng"
+SHORT = {"NO", "AD", "TC", "ID", "DT"}     # short words of a form
 GAP = "   "                      # marks a column gap inside a row
 TOKEN = re.compile(r"[^\W_]+")
 
@@ -170,6 +176,29 @@ def _rows(page_no, lines):
     for g in groups:
         rows.append(Row(page_no, sorted(g[2], key=lambda w: w.x0)))
     rows.sort(key=lambda r: (not r.flat, r.y))
+    return _tight_cells(_tight_cells(rows))
+
+
+def _tight_cells(rows):
+    """In a narrow table the text of one cell can almost touch the next cell. Such a cell starts where cells of the rows
+    around it start."""
+    flat = [r for r in rows if r.flat]
+    starts = []
+    for r in flat:
+        starts.append([r.x_at(m.end()) for m in re.finditer(GAP, r.text)])
+    for i, r in enumerate(flat):
+        near = [(abs(k - i), x) for k in range(max(i - 6, 0), min(i + 7, len(flat))) if k != i and abs(flat[k].y - r.y) < 9 * max(r.h, 8)
+                for x in starts[k] if x is not None]
+        found = False
+        for v, w in zip(r.words, r.words[1:]):
+            gap = w.x0 - v.x1
+            if near and not w.cell and 0.28 * w.h < gap <= min(max(v.h, w.h), 14):
+                same = [d for d, x in near if abs(x - w.x0) < (3 if w.ocr else 1.2)]
+                if len(same) > 1 or same == [1]:
+                    w.cell = found = True
+        if found:
+            rows[rows.index(r)] = r = Row(r.page, r.words)
+            starts[i] = [r.x_at(m.end()) for m in re.finditer(GAP, r.text)]
     return rows
 
 
@@ -213,22 +242,22 @@ def barcodes(page):
     return found
 
 
-def _ocr_once(page, turn, hide):
-    pix = _pixmap(page, OCR_DPI, turn, gray=True)
+def _ocr_once(page, turn, hide, dpi=OCR_DPI):
+    pix = _pixmap(page, dpi, turn, gray=True)
     if not turn:
         for r in hide:                             # barcodes confuse the OCR
-            q = pymupdf.IRect(r * (OCR_DPI / 72)) & pix.irect
+            q = pymupdf.IRect(r * (dpi / 72)) & pix.irect
             if not q.is_empty:
                 pix.set_rect(q, (255,))
-    clean = _without_lines(_array(pix)[:, :, 0])
+    clean = _without_lines(even(_array(pix)[:, :, 0]))
     pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.Pixmap(pymupdf.csGRAY, pix.w, pix.h, clean.tobytes(), False))
-    pix.set_dpi(OCR_DPI, OCR_DPI)
+    pix.set_dpi(dpi, dpi)
     pdf = pix.pdfocr_tobytes(compress=False, language=LANGUAGES, tessdata=tessdata())
     doc = pymupdf.open("pdf", pdf)
     p = doc[0]
     w, h = (page.rect.width, page.rect.height) if turn in (0, 180) else (page.rect.height, page.rect.width)
     lines = list(_lines(p, True, (w / p.rect.width, h / p.rect.height)))
-    _tighten(lines, clean)
+    _tighten(lines, clean, dpi)
     return lines
 
 
@@ -243,6 +272,11 @@ def _runs(dark, length):
     total = np.cumsum(thick, axis=1, dtype=kind)
     full = np.zeros_like(dark)
     np.greater_equal(total[:, length:] - total[:, :-length], int(np.ceil(0.96 * length)), out=full[:, :-length])
+    # Above and below a line there is paper. A row through the middle of blurred letters is no line.
+    free = np.zeros_like(dark)
+    free[9:-9] = ~(dark[:-18] | dark[18:])
+    free = np.cumsum(free, axis=1, dtype=kind)
+    full[:, :-length] &= free[:, length:] - free[:, :-length] > 0.5 * length
     busy = np.flatnonzero(full.any(1))             # most rows have no line at all
     out = np.zeros_like(dark)
     if len(busy):
@@ -267,9 +301,9 @@ def _without_lines(gray):
     return out
 
 
-def _tighten(lines, img):
+def _tighten(lines, img, dpi):
     """OCR gives every word the height of its whole line. This cuts the boxes down to the ink."""
-    k = OCR_DPI / 72
+    k = dpi / 72
     for words, _ in lines:
         for w in words:
             x0, x1 = max(int(w.x0 * k), 0), int(w.x1 * k) + 1
@@ -333,6 +367,24 @@ def text_turn(page):
     return best if count[best] > 0.7 * sum(count.values()) and count[best] > 40 else 0
 
 
+def picture_size(page):
+    """(width, height) in points for a page that is one picture and has an unusual size, otherwise None.
+    Phones and scanner apps often store a page of 3000 points, more than a metre. OCR would then see
+    letters several times too large and read nothing."""
+    page_long = max(page.rect.width, page.rect.height)
+    share, _ = coverage(page)
+    images = [(pymupdf.Rect(i["bbox"]), i) for i in page.get_image_info()]
+    if share < 0.5 or not images:
+        return None
+    box, big = max(images, key=lambda x: x[0].get_area())
+    dpi = max(big["width"], big["height"]) / max(box.width, box.height, 1) * 72
+    if page_long <= 1300 and 150 <= dpi <= 600 or 600 <= page_long <= 900 and dpi <= 600:
+        return None                                # a normal scan
+    dots = page_long * dpi / 72
+    new = min(max(min(dots * 72 / 110, 842), dots * 72 / OCR_DPI, 420), 1300)
+    return page.rect.width * new / page_long, page.rect.height * new / page_long
+
+
 def coverage(page):
     """Share of the page covered by images, and the images' rectangles."""
     area, rects = 0.0, []
@@ -349,12 +401,78 @@ def read_digital(page, page_no):
     return _rows(page_no, _lines(page))
 
 
-def read_ocr(page, page_no, hide=(), turn=True):
-    """turn=False: the page is known to be upright."""
+def read_ocr(page, page_no, hide=(), turn=True, again=0):
+    """turn=False: the page is known to be upright. again: resolution for a second look. In photos the OCR
+    sometimes passes over whole lines that are perfectly readable; at another size it passes over other lines."""
     lines, turn = ocr_lines(page, hide, turn)
+    if again and not turn:
+        have = [w for words, _ in lines for w in words]
+
+        def known(w):
+            """The first look has something at this place, or the same word right beside it."""
+            for v in have:
+                wide, high = min(w.x1, v.x1) - max(w.x0, v.x0), min(w.y1, v.y1) - max(w.y0, v.y0)
+                if wide > 0 and high > 0 and wide * high > 0.2 * (w.x1 - w.x0) * (w.y1 - w.y0):
+                    return True
+                if w.text == v.text and abs(w.x0 - v.x0) < w.h and abs(w.yc - v.yc) < 1.5 * w.h:
+                    return True
+            return False
+
+        for words, flat in _ocr_once(page, 0, hide, again):
+            words = [w for w in words if not known(w)]
+            if words:
+                lines.append((words, flat))
+        return _without_dust(_rows(page_no, lines)), turn
     return _rows(page_no, lines), turn
+
+
+def read_second(page, page_no, hide=()):
+    """(rows, places with writing that could not be read) by the second reader, for a page that is upright."""
+    dpi = round(min(max(2400 / max(page.rect.width, page.rect.height) * 72, 150), 400))
+    pix, k = _pixmap(page, dpi), 72 / dpi
+    lines, unclear = [], []
+    for sure, corners, found in read_picture(Image.frombytes("RGB", (pix.w, pix.h), pix.samples)):
+        xs, ys = [x * k for x, _ in corners], [y * k for _, y in corners]
+        if sure < READABLE:
+            unclear.append(pymupdf.Rect(min(xs), min(ys), max(xs), max(ys)) & page.rect)
+            continue
+        words = [Word("".join(c for c, _ in w), [tuple(v * k for v in box) for _, box in w], True) for w in found]
+        words = [w for w in words if not inside(w, hide)]
+        if words:
+            lines.append((words, True))
+    return _rows(page_no, lines), unclear
+
+
+def _without_dust(rows):
+    """Specks and the grain of the paper in a photo become single letters. They stood between a label and its value
+    and between two lines of an address, which were then not taken for one."""
+    out = []
+    for row in rows:
+        words = []
+        for k, w in enumerate(row.words):
+            size = sum(c.isalnum() for c in w.text)
+            alone = all(n is None or max(n.x0 - w.x1, w.x0 - n.x1) > w.h
+                        for n in (row.words[k - 1] if k else None, row.words[k + 1] if k + 1 < len(row.words) else None))
+            dust = size < 3 and alone and w.text not in ":" or size < 2 and len(w.text) == 2 and w.text[0] in "(—_"
+            if not dust or fold(w.text).strip(".:") in SHORT:
+                words.append(w)
+        if len(words) == len(row.words):
+            out.append(row)
+        elif any(c.isalnum() for w in words for c in w.text):
+            out.append(Row(row.page, words, row.flat))
+    return out
 
 
 def inside(word, rects):
     p = pymupdf.Point((word.x0 + word.x1) / 2, word.yc)
     return any(p in r for r in rects)
+
+
+def unreadable(page, rows):
+    """A page with ink but hardly a readable word: handwriting, a photo, a very poor scan."""
+    words = [w.text.strip(".,:;()'\"") for r in rows for w in r.words]
+    good = [t for t in words if re.search(r"\d{3}", t) or len(t) > 3 and t.isalpha() and re.search("[AEIOU]", fold(t))]
+    if len(good) >= 5 and sum(map(len, good)) > 0.3 * sum(map(len, words)):
+        return False
+    gray = _array(_pixmap(page, 50, gray=True))[:, :, 0].astype(np.int16)
+    return bool((abs(gray - np.median(gray)) > 60).mean() > 0.004)

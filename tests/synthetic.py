@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pymupdf
 import zxingcpp
+from PIL import Image, ImageFilter
 
 FIRST = "Ayşe Çağla İbrahim Gülşen Oğuz Şükrü Işıl Müge Yiğit Zübeyde Mehmet Fatma Hüseyin Emine".split()
 LAST = "Yılmaz Öztürk Çelik Şahin Işık Güneş Doğan Kılıç Aydın Koç Türkoğlu Sarıkaya Büyükçelebi Uğurlu".split()
@@ -184,6 +185,30 @@ def scan(pdf, dpi=200, angle=0.7, noise=14, quality=65, seed=0, text_layer=None)
                 tw.append((w[0], w[3] - 2 + text_layer), w[4], fontsize=9)
             tw.write_text(p, render_mode=3)
     return out.tobytes()
+
+
+def photo(pdf, long=2000, turn=5.0, shadow=0.5, seed=0):
+    """Page 1 as a phone photo: lying askew on a dark table, with a shadow over it, slightly blurred and grainy.
+    Returns the picture and a function that says where a point of the page lies in it."""
+    pix = pymupdf.open("pdf", pdf)[0].get_pixmap(dpi=250)
+    page = Image.frombytes("RGB", (pix.w, pix.h), pix.samples)
+    w, h = int(long * 0.75), long
+    k = min(0.88 * w / page.width, 0.88 * h / page.height)
+    small = page.resize((int(page.width * k), int(page.height * k)), Image.LANCZOS)
+    table = Image.new("RGB", (w, h), (96, 74, 58))
+    table.paste(small, ((w - small.width) // 2, (h - small.height) // 2))
+    table = table.rotate(-turn, Image.BICUBIC, fillcolor=(96, 74, 58)).filter(ImageFilter.GaussianBlur(long / 2700))
+    a = np.asarray(table).astype(np.float32)
+    x = np.linspace(0, 1, w)[None, :] + 0.4 * np.linspace(0, 1, h)[:, None]
+    a *= (1 - shadow / (1 + np.exp(-(x - 0.75) * 9)))[..., None]
+    a += np.random.default_rng(seed).normal(0, 5, (h, w, 1))
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+
+    def place(x, y):
+        x, y = x * 250 / 72 * k - small.width / 2, y * 250 / 72 * k - small.height / 2
+        return w / 2 + x * c - y * s, h / 2 + x * s + y * c
+
+    return Image.fromarray(a.clip(0, 255).astype(np.uint8)), place
 
 
 if __name__ == "__main__":

@@ -3,9 +3,9 @@ from PyInstaller.utils.hooks import collect_data_files
 
 a = Analysis(
     ["redact.py"],
-    datas=[("tessdata", "tessdata"), ("assets", "assets"), ("LICENSE", ".")] + collect_data_files("sv_ttk"),
+    datas=[("tessdata", "tessdata"), ("assets", "assets"), ("models", "models"), ("LICENSE", ".")] + collect_data_files("sv_ttk"),
     hiddenimports=["redactor.window"],
-    excludes=["pytest", "matplotlib", "PIL", "IPython", "pandas", "scipy"],
+    excludes=["pytest", "matplotlib", "IPython", "pandas", "scipy"],
 )
 exe = EXE(
     PYZ(a.pure), a.scripts, a.binaries, a.datas,

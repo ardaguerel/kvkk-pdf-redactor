@@ -6,7 +6,7 @@ import pymupdf
 import pytest
 
 from redactor import rules as R
-from redactor.core import Job, NeedPassword
+from redactor.core import Job, NeedPassword, NoAccess
 from redactor.detect import Options
 from redactor.pool import Processes
 from synthetic import Maker, darkness, on_scan, places, scan
@@ -355,8 +355,49 @@ def test_patient_and_witness_who_are_nurses(tmp_path):
 
 
 def test_low_resolution_is_reported(tmp_path):
+    """What counts is how many dots a letter has, not the number of dots per inch that the file claims."""
     data = Maker(1).english().pdf
-    job, r, out = run(tmp_path, scan(data, dpi=150), strict=True)
+    job, r, out = run(tmp_path, scan(data, dpi=60), strict=True)
     assert job.info[0].coarse and not r.ok
-    job, r, out = run(tmp_path, scan(data, dpi=200), strict=True)
+    job, r, out = run(tmp_path, scan(data, dpi=150), strict=True)
     assert not job.info[0].coarse and r.ok, r.left
+
+
+def test_phone_photo_with_a_wrong_size(tmp_path):
+    """A photo of 3000 points is more than a metre wide. Letters of that size were not read, and the check passed."""
+    s = Maker(12).letter()
+    pix = pymupdf.open("pdf", s.pdf)[0].get_pixmap(matrix=pymupdf.Matrix(5, 5))
+    pix.set_dpi(72, 72)
+    job, r, out = run(tmp_path, pix.tobytes("jpeg"), name="foto.jpg")
+    assert max(out[0].rect.width, out[0].rect.height) <= 1300 and not job.info[0].coarse
+    for what, rect, must in places(s):
+        if must:
+            k = out[0].rect.width / 595
+            corners = on_scan(rect, pymupdf.Rect(0, 0, 595, 842), 0)
+            assert darkness(out[0], [c * k for c in corners]) > 0.93, what
+
+
+def test_page_that_cannot_be_read_is_reported(tmp_path):
+    doc = pymupdf.open()
+    p = doc.new_page()
+    for k in range(20):                            # something like handwriting
+        p.draw_polyline([(80 + i * 9, 100 + k * 28 + (i * i * (k + 3)) % 15) for i in range(40)], width=1.5)
+    job, r, out = run(tmp_path, p.get_pixmap(dpi=200).tobytes("png"), name="el.png", strict=True)
+    assert job.info[0].unread and not r.ok
+    doc = pymupdf.open()
+    doc.new_page()
+    job, r, out = run(tmp_path, doc.tobytes(), name="leer.pdf", strict=True)
+    assert r.ok
+
+
+def test_folder_without_access(tmp_path):
+    path = tmp_path / "a.pdf"
+    path.write_bytes(Maker(1).english().pdf)
+    job = Job(str(path))
+    job.read()
+    job.find()
+    job.folder = str(tmp_path / "missing")
+    with pytest.raises(NoAccess):
+        job.save()
+    job.folder = str(tmp_path)
+    assert job.save().ok

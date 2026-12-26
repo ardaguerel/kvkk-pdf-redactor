@@ -2,24 +2,35 @@
 several pages can be handled at the same time in separate processes."""
 import re
 from dataclasses import dataclass, field
+from statistics import median
 
 import numpy as np
 import pymupdf
 
 from . import rules as R
 from .detect import Detector
-from .pages import barcodes, coverage, inside, read_digital, read_ocr, text_turn, _array, _pixmap
+from .pictures import even, tilt
+from .reader import NoReader
+from .pages import barcodes, coverage, inside, read_digital, read_ocr, read_second, text_turn, unreadable, OCR_DPI, _array, _pixmap
 
+SMALL = 8.5                     # letters with fewer dots than this are not read reliably
 NAME_WIDTH = 90                 # shortest tape over a name, in points, where there is room
 
 
 @dataclass
 class PageInfo:
     scanned: bool = False
-    coarse: int = 0                 # resolution of a scan that is too low for reliable OCR
-    turn: int = 0
+    letters: float = 0              # height of the letters in the scan, in dots
+    coarse: float = 0               # the same, if they are too small for reliable OCR
+    again: int = 0                  # resolution for a second look at a photo or a coarse scan
+    print_only: bool = False        # the second reader did not start, so handwriting was not read
+    unread: bool = False            # there is something on the page, but hardly a word could be read
+    turn: int = 0                   # it lay on its side by this angle
+    lean: float = 0                 # it was tilted by this angle
     codes: list = field(default_factory=list)
     rows: list = field(default_factory=list)
+    second: list = field(default_factory=list)                     # the same page, read by the second reader
+    unclear: list = field(default_factory=list)                    # writing that neither of them could read
 
 
 @dataclass
@@ -61,19 +72,44 @@ def read_page(data, n):
         page.remove_rotation()
         doc, changed = pymupdf.open("pdf", doc.tobytes()), True
         page = doc[0]
-    info = _read(page, n)
+    dpi, lean = _resolution(page), _lean(page)
+    if lean:
+        doc, changed = _turned(page, -lean), True
+        page = doc[0]
+    info = _read(page, n, dpi)
     if info.turn:                                  # a scan: replace it by its upright picture
-        turn, pix = info.turn, _pixmap(page, 300, info.turn)
-        doc, changed = pymupdf.open(), True
-        page = doc.new_page(width=pix.w * 72 / 300, height=pix.h * 72 / 300)
-        page.insert_image(page.rect, stream=pix.tobytes("jpeg", jpg_quality=90))
-        coarse, info = info.coarse, _read(page, n)
-        info.coarse = coarse
-    info.turn = turn
+        turn = info.turn
+        doc, changed = _turned(page, turn), True
+        page = doc[0]
+        info = _read(page, n, dpi)
+    info.turn, info.lean = turn, -lean
     return info, doc.tobytes() if changed else None
 
 
-def _read(page, n):
+def _turned(page, angle):
+    """The page as a picture, turned by this angle."""
+    pix, doc = _pixmap(page, 300, angle), pymupdf.open()
+    new = doc.new_page(width=pix.w * 72 / 300, height=pix.h * 72 / 300)
+    new.insert_image(new.rect, stream=pix.tobytes("jpeg", jpg_quality=90))
+    return doc
+
+
+def _resolution(page):
+    """Dots per inch of the picture that fills the page."""
+    sizes = [i["width"] / max(pymupdf.Rect(i["bbox"]).width, 1) * 72 for i in page.get_image_info()
+             if pymupdf.Rect(i["bbox"]).get_area() > 0.4 * page.rect.get_area()]
+    return max(sizes, default=OCR_DPI)
+
+
+def _lean(page):
+    """By how many degrees a photographed or badly scanned page is tilted; 0 if it is not worth correcting."""
+    if coverage(page)[0] < 0.5:
+        return 0
+    angle = tilt(even(_array(_pixmap(page, 100, gray=True))[:, :, 0].copy()))
+    return angle if abs(angle) >= 1 else 0
+
+
+def _read(page, n, dpi):
     info = PageInfo(codes=barcodes(page))
     rows = read_digital(page, n)
     text = "".join(w.text for r in rows for w in r.words)
@@ -82,10 +118,24 @@ def _read(page, n):
     drawn = bool(images) or len(text) < 15 and bool(page.get_cdrawings())
     info.scanned = share >= 0.5 or (len(text) < 15 and drawn) or broken > 0.05 * max(len(text), 1)
     if info.scanned:
-        sizes = [i["width"] / max(pymupdf.Rect(i["bbox"]).width, 1) * 72 for i in page.get_image_info()
-                 if pymupdf.Rect(i["bbox"]).get_area() > 0.4 * page.rect.get_area()]
-        info.coarse = round(max(sizes)) if sizes and max(sizes) < 180 else 0
-        info.rows, info.turn = read_ocr(page, n, info.codes)
+        look = _array(_pixmap(page, 100, gray=True))[:, :, 0].copy()
+        info.again = 400 if dpi < 180 else 220 if even(look) is not look else 0
+        info.rows, info.turn = read_ocr(page, n, info.codes, again=info.again)
+        info.letters = round(median(r.h for r in info.rows for _ in r.words) * dpi / 72, 1) if info.rows else 0
+        info.coarse = info.letters if info.letters < SMALL else 0
+        if not info.turn:
+            unclear = []
+            try:
+                info.second, unclear = read_second(page, n, info.codes)
+            except NoReader:
+                info.print_only = True
+            junk = unreadable(page, info.rows)
+            info.unread = junk and unreadable(page, info.second)
+            if junk and not info.unread:           # handwriting: the first reader saw only signs without meaning
+                info.rows = []
+            seen = [pymupdf.Rect(w.x0, w.y0, w.x1, w.y1) for row in info.second for w in row.words]
+            info.unclear = [r for r in unclear if max(r.width, r.height) > 2 * min(r.width, r.height) and  # not an icon or a speck
+                            sum((r & w).get_area() for w in seen if w.intersects(r)) < 0.4 * r.get_area()]
     elif share >= 0.01:                        # digital page with pictures: read those too
         extra, _ = read_ocr(page, n, info.codes)
         have = [pymupdf.Rect(w.x0, w.y0, w.x1, w.y1) for r in rows for w in r.words]
@@ -94,6 +144,11 @@ def _read(page, n):
             if words:
                 rows.append(type(row)(n, words, row.flat))
         info.rows = rows
+        try:
+            info.second = [type(row)(n, words, row.flat) for row in read_second(page, n, info.codes)[0]
+                           if (words := [w for w in row.words if inside(w, images) and not inside(w, have)])]
+        except NoReader:
+            info.print_only = True
     else:
         info.rows = rows
     return info
@@ -111,9 +166,10 @@ def tapes(hits, rect):
             r = pymupdf.Rect(r)
             pad = 1.5 if h.row is None or not h.row.ocr else 2.5
             if h.row is not None and h.row.flat and h.kind in (R.PATIENT, R.RELATIVE, R.MAYBE, R.WORD):
-                if r.width < NAME_WIDTH:
+                wide = NAME_WIDTH * min(rect.width / 595, 1)               # less on a small picture
+                if r.width < wide:
                     limit = min([c[0] - 3 for c in h.row.cmap[h.b:] if c] + [rect.x1 - 20])
-                    r.x1 = max(r.x1, min(r.x0 + NAME_WIDTH, limit))
+                    r.x1 = max(r.x1, min(r.x0 + wide, limit))
             out.append(((r + (-pad, -1.5, pad, 1.5)) & rect, h))
     return out
 
@@ -221,7 +277,12 @@ def check_page(task):
         if q.width > 1 and q.height > 1 and img[q.y0:q.y1, q.x0:q.x1].mean() > 40:
             left.append((n + 1, "tape missing", R.mask(h.text)))
     known = [r for h in task.hits if not h.tape for r in h.rects]
-    for rows in (read_ocr(page, n, turn=False)[0], read_digital(page, n)):
+    looks = [read_digital(page, n)]
+    if task.info.rows or not task.info.second:
+        looks.append(read_ocr(page, n, turn=False, again=task.info.again)[0])
+    if task.info.second:
+        looks.append(read_second(page, n)[0])
+    for rows in looks:
         rows = [type(r)(n, ws, r.flat) for r in rows if (ws := [w for w in r.words if not inside(w, black)])]
         check = Detector(task.options)
         check.people, check.dates = dict(task.known["people"]), set(task.known["dates"])

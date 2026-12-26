@@ -9,7 +9,7 @@ import multiprocessing
 import sys
 
 from redactor import __version__
-from redactor.core import Job, NeedPassword
+from redactor.core import Job, NeedPassword, NoAccess
 from redactor.detect import Options
 from redactor.pool import Processes
 from redactor.texts import kind
@@ -32,8 +32,13 @@ def automatic(a):
             pool = pool or Processes()
             job.pool = pool
         job.read()
-        job.find(Options(not a.keep_protocol_no, not a.labelled_names_only, not a.keep_barcodes, a.keep, a.tape))
-        r = job.save(flatten=a.images, strict=True)
+        job.find(Options(not a.keep_protocol_no, not a.labelled_names_only, not a.keep_addresses, not a.keep_barcodes, a.keep, a.tape))
+        try:
+            r = job.save(flatten=a.images, strict=True)
+        except NoAccess as e:
+            print(f"{path}: no copy written, this folder is read-only ({e})")
+            worst = 2
+            continue
         taped = sum(h.tape for h in job.all_hits())
         print(f"{'PASS  ' if r.ok else 'REVIEW'} {r.path}  ({taped} taped)")
         for page, what, masked in r.left:
@@ -50,6 +55,7 @@ def main():
     p.add_argument("--auto", action="store_true", help="no window; you still have to read the result")
     p.add_argument("--keep-protocol-no", action="store_true", help='leave the hospital "Protokol No" visible')
     p.add_argument("--labelled-names-only", action="store_true", help="do not tape names that have no label")
+    p.add_argument("--keep-addresses", action="store_true", help="do not tape addresses")
     p.add_argument("--keep-barcodes", action="store_true")
     p.add_argument("--keep", action="append", default=[], metavar="TEXT", help="name or code that stays visible")
     p.add_argument("--tape", action="append", default=[], metavar="TEXT", help="extra name or word to tape")

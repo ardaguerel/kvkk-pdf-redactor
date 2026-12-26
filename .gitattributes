@@ -1,3 +1,4 @@
 * text=auto
 *.bat text eol=crlf
 *.traineddata binary
+*.onnx binary

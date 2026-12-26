@@ -5,7 +5,13 @@ from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
+from .pages import LOCK
 from .work import warm_up
+
+
+def _here(work, job):
+    with LOCK:
+        return work(*job)
 
 
 class Inline:
@@ -18,7 +24,7 @@ class Inline:
         for job in jobs:
             if progress(len(out), total) is False:
                 return None
-            out.append(work(*job))
+            out.append(_here(work, job))
         progress(total, total)
         return out
 
@@ -56,10 +62,10 @@ class Processes:
                 return None
             job, f = waiting.popleft()
             try:
-                out.append(f.result() if f else work(*job))
+                out.append(f.result() if f else _here(work, job))
             except BrokenProcessPool:              # a process was killed: finish without it
                 self.pool = None
-                out.append(work(*job))
+                out.append(_here(work, job))
         progress(total, total)
         return out
 
